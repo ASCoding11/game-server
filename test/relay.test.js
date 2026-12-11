@@ -206,3 +206,45 @@ test('a room stays in memory briefly after everyone leaves', async () => {
   const s = await b.db.ref('rooms/cl-10/round').once('value');
   assert.deepEqual(s.val(), { id: 3 });
 });
+
+test('a write inside one player only wakes that player on child listeners, and removals and new players still fire', async () => {
+  const a = page('ann'), b = page('ben'), c = page('cat');
+  const log = [];
+  const players = c.db.ref('rooms/cl-kids/players');
+  players.on('child_added', s => log.push('add ' + s.key + ' ' + JSON.stringify(s.val())));
+  players.on('child_changed', s => log.push('chg ' + s.key + ' ' + JSON.stringify(s.val())));
+  players.on('child_removed', s => log.push('del ' + s.key + ' ' + JSON.stringify(s.val())));
+  await a.db.ref('rooms/cl-kids/players/ann').set({ x: 1 });
+  await b.db.ref('rooms/cl-kids/players/ben').set({ x: 2 });
+  await until(() => log.length === 2);
+  await a.db.ref('rooms/cl-kids/players/ann').update({ x: 3, 'at/t': 9 });
+  await until(() => log.length === 3);
+  await a.db.ref('rooms/cl-kids/players/ann/x').set(3);                 // no change: nothing fires
+  await b.db.ref('rooms/cl-kids/players/ben/x').set(null);              // ben's only value goes, so ben goes
+  await until(() => log.length === 4);
+  await b.db.ref('rooms/cl-kids/players/ben/y').set(5);                 // and comes back through a deep write
+  await until(() => log.length === 5);
+  assert.deepEqual(log, ['add ann {"x":1}', 'add ben {"x":2}', 'chg ann {"x":3,"at":{"t":9}}', 'del ben {"x":2}', 'add ben {"y":5}']);
+  // one write that touches two children of a shared list, then the whole list going at once
+  const bots = [];
+  c.db.ref('rooms/cl-kids/bots').on('child_added', s => bots.push('add ' + s.key + ' ' + s.val()));
+  c.db.ref('rooms/cl-kids/bots').on('child_changed', s => bots.push('chg ' + s.key + ' ' + s.val()));
+  c.db.ref('rooms/cl-kids/bots').on('child_removed', s => bots.push('del ' + s.key + ' ' + s.val()));
+  await a.db.ref('rooms/cl-kids/bots').set({ b1: 1, b2: 1 });
+  await until(() => bots.length === 2);
+  await a.db.ref('rooms/cl-kids').update({ 'bots/b1': 2, 'bots/b2': 2, 'bots/b3': 2 });
+  await until(() => bots.length === 5);
+  await a.db.ref('rooms/cl-kids/bots').remove();
+  await until(() => bots.length === 8);
+  assert.deepEqual(bots.slice(0, 2), ['add b1 1', 'add b2 1']);
+  assert.deepEqual(bots.slice(2, 5).sort(), ['add b3 2', 'chg b1 2', 'chg b2 2']);
+  assert.deepEqual(bots.slice(5), ['del b1 2', 'del b2 2', 'del b3 2']);
+  // a snapshot's value is a private copy
+  let snap; players.child('ann').on('value', s => { snap = s; });
+  await a.db.ref('rooms/cl-kids/players/ann').set({ k: { n: 1 } });
+  await until(() => snap && snap.exists() && snap.val().k);
+  snap.val().k.n = 99;
+  assert.equal(snap.val().k.n, 1);
+  assert.equal(snap.child('k/n').val(), 1);
+  assert.equal(snap.numChildren(), 1);
+});
