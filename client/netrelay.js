@@ -228,9 +228,33 @@
     var paths = op ? expand(op).map(function (w) { return w[0]; }) : null, self = this;
     this.listeners.slice().forEach(function (l) {
       if (self.listeners.indexOf(l) < 0) return;
-      if (paths && !paths.some(function (p) { return overlaps(p, l.segs); })) return;
-      self.refresh(l);
+      if (!paths) return self.refresh(l);
+      // A child listener (players) hit by a write inside one child (players/<uid>/...) only needs that child
+      // looked at again, not every player in the room. This is nearly every message in a match.
+      var n = l.segs.length, keys = null, whole = false, i, p;
+      for (i = 0; i < paths.length; i++) {
+        p = paths[i];
+        if (!overlaps(p, l.segs)) continue;
+        if (p.length > n && l.type !== 'value' && !l.q && l.last) { if (!keys) keys = []; if (keys.indexOf(p[n]) < 0) keys.push(p[n]); }
+        else { whole = true; break; }
+      }
+      if (whole) self.refresh(l);
+      else if (keys) for (i = 0; i < keys.length; i++) self.refreshChild(l, keys[i]);
     });
+  };
+  // One child of a child listener: compare it with what the listener last saw and fire if that changed.
+  Conn.prototype.refreshChild = function (l, k) {
+    var parent = getAt(this.tree, l.segs), v = isObj(parent) ? parent[k] : undefined, prev = l.last, ref = l.ref;
+    var had = k in prev, s = v === null || v === undefined ? undefined : JSON.stringify(v);
+    if (s === undefined) {
+      if (!had) return;
+      var gone = prev[k]; delete prev[k];
+      if (l.type === 'child_removed') l.cb.call(l.ctx, snapStr(gone, k, ref.child(k)));
+      return;
+    }
+    if (had && prev[k] === s) return;
+    prev[k] = s;
+    if (l.type === (had ? 'child_changed' : 'child_added')) l.cb.call(l.ctx, snapStr(s, k, ref.child(k)), null);
   };
   Conn.prototype.refresh = function (l) {
     var cur = getAt(this.tree, l.segs);
@@ -240,15 +264,15 @@
       var s = JSON.stringify(cur === undefined ? null : cur);
       if (l.last === s) return;
       l.last = s;
-      l.cb.call(l.ctx, snapOf(cur === null ? null : JSON.parse(s), ref.key, ref));
+      l.cb.call(l.ctx, snapStr(s, ref.key, ref));
       return;
     }
     var now = {}, ks = keysOf(cur), prev = l.last || {};
     ks.forEach(function (k) { now[k] = JSON.stringify(cur[k]); });
     l.last = now;
-    if (l.type === 'child_added') ks.forEach(function (k) { if (!(k in prev)) l.cb.call(l.ctx, snapOf(JSON.parse(now[k]), k, ref.child(k)), null); });
-    else if (l.type === 'child_changed') ks.forEach(function (k) { if (k in prev && prev[k] !== now[k]) l.cb.call(l.ctx, snapOf(JSON.parse(now[k]), k, ref.child(k)), null); });
-    else if (l.type === 'child_removed') Object.keys(prev).forEach(function (k) { if (!(k in now)) l.cb.call(l.ctx, snapOf(JSON.parse(prev[k]), k, ref.child(k))); });
+    if (l.type === 'child_added') ks.forEach(function (k) { if (!(k in prev)) l.cb.call(l.ctx, snapStr(now[k], k, ref.child(k)), null); });
+    else if (l.type === 'child_changed') ks.forEach(function (k) { if (k in prev && prev[k] !== now[k]) l.cb.call(l.ctx, snapStr(now[k], k, ref.child(k)), null); });
+    else if (l.type === 'child_removed') Object.keys(prev).forEach(function (k) { if (!(k in now)) l.cb.call(l.ctx, snapStr(prev[k], k, ref.child(k))); });
   };
   // Wait out a reconnect if one is under way (school Wi-Fi drops for a second or two all the time).
   Conn.prototype.whenOpen = function () {
@@ -314,6 +338,24 @@
   function conn(key) { return conns[key] || (conns[key] = new Conn(key)); }
 
   // ---------------- Snapshots ----------------
+  // A snapshot for a listener, made from the JSON text the listener already keeps: val() parses a fresh copy from
+  // it, which is half the work of copying an object (text out, then text in) on every position update.
+  function snapStr(s, key, ref) {
+    var snap = null, full = function () { return snap || (snap = snapOf(JSON.parse(s), key, ref)); };
+    var parse = function () { return JSON.parse(s); };
+    return {
+      key: key == null ? null : key,
+      ref: ref,
+      val: parse, exportVal: parse, toJSON: parse,
+      exists: function () { return s !== 'null'; },
+      hasChildren: function () { return full().hasChildren(); },
+      numChildren: function () { return full().numChildren(); },
+      get size() { return full().size; },
+      hasChild: function (p) { return full().hasChild(p); },
+      child: function (p) { return full().child(p); },
+      forEach: function (fn) { return full().forEach(fn); }
+    };
+  }
   function snapOf(val, key, ref) {
     return {
       key: key == null ? null : key,
