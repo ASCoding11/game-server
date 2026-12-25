@@ -5,42 +5,58 @@
 // Messages from the page (all answered, so the page knows each write landed):
 //   op    {o:'s'|'u'|'r', p, v}         set / update / remove at path p (relative to the room)
 //   cas   {p, expect, v}                write v only if the value at p is still `expect` (transactions)
-//   od    {k:'s'|'u'|'r'|'c', p, v}     on-disconnect writes ('c' cancels the ones at or under p)
+//   od    {k:'s'|'u'|'r'|'c', p, v}     on-disconnect writes ('c' cancels the ones at or under p), up to 4 KB each
 //   sync  {}                            the whole room again (after a reconnect)
 //   time  {}                            the server clock
 // Messages to the page:
 //   hello {uid, now, tree}              sent once on join
 //   x     op                            someone else's write, with server values filled in
 import { Room } from '@colyseus/core';
-import { splitPath, getAt, applyOp, resolveOp, expand, same, clean } from './tree.js';
+import { splitPath, getAt, applyOp, resolveOp, expand, same, clean, badPath, tooDeep } from './tree.js';
 
 // A room code: most games use <prefix>-<code> (cl-4821, ss-pub-2); Rumble Karts' codes have no prefix (lobby-2, maple42).
 export const ROOM_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,44}$/;
 export const live = new Map();          // room code -> RelayRoom, for /peek
 
-const LINGER_MS = 2 * 60 * 1000;        // keep an empty room's data this long, like a refresh or a quick rejoin needs
 const RECONNECT_S = 15;                 // a dropped player has this long to come back before their disconnect writes run
-const MAX_OP_BYTES = 64 * 1024;
+export const MAX_OP_BYTES = 64 * 1024;
+const MAX_OD_BYTES = 4 * 1024;          // a disconnect write is held outside the room's data, so it stays small
 const MAX_ROOM_BYTES = 2 * 1024 * 1024;
 const RATE = 120, BURST = 240;          // writes per second per player (games send 10-20)
+const BYTE_RATE = 256 * 1024, BYTE_BURST = 1024 * 1024;   // and bytes per second (the busiest host sends about 60 KB)
+const MAX_ROOMS_EACH = 20;              // rooms one player may have opened that are still in memory
+
+const made = new Map();                 // uid -> how many rooms in memory they opened
 
 export class RelayRoom extends Room {
+  static lingerMs = 2 * 60 * 1000;      // keep an empty room's data this long, like a refresh or a quick rejoin needs
+  static activeMs = 5000;               // a player who wrote their own entry this recently is playing
   maxClients = 40;
   autoDispose = false;
+
+  // Runs before a room is made or joined, so someone who isn't signed in never gets as far as opening one.
+  static async onAuth(token, options) {
+    if (!RelayRoom.verify) throw new Error('Server not configured');
+    const auth = await RelayRoom.verify(options && options.token);
+    options.by = auth.uid;              // onCreate only gets the options (this replaces whatever the page put there)
+    return auth;
+  }
 
   onCreate(options) {
     const key = options && options.room;
     if (typeof key !== 'string' || !ROOM_KEY.test(key)) throw new Error('Bad room code');
     if (live.has(key)) throw new Error('That room is full');
+    const mine = made.get(options.by) || 0;
+    if (mine >= MAX_ROOMS_EACH) throw new Error('Too many rooms');
+    this.by = options.by;
+    made.set(this.by, mine + 1);
     this.key = key;
     this.tree = null;
     this.od = new Map();                // sessionId -> Map(path -> op)
-    this.full = false;
-    this.lingerT = null;
+    this.size = 0; this.added = 0; this.sizedAt = 0;   // see hasRoomFor
     live.set(key, this);
     this.setMetadata({ room: key });
-    // Room size check every 10 s; a room that grows past the cap only accepts removals until it shrinks.
-    this.clock.setInterval(() => { this.full = JSON.stringify(this.tree || {}).length > MAX_ROOM_BYTES; }, 10000);
+    this.linger();                      // in case whoever opened it never arrives
 
     this.onMessage('op', (client, msg) => this.handleOp(client, msg));
     this.onMessage('cas', (client, msg) => this.handleCas(client, msg));
@@ -49,15 +65,15 @@ export class RelayRoom extends Room {
     this.onMessage('time', () => Date.now());
   }
 
-  async onAuth(client, options) {
-    const verify = this.constructor.verify;
-    if (!verify) throw new Error('Server not configured');
-    return verify(options && options.token);
+  // Close the room after a while with nobody in it.
+  linger() {
+    if (this.lingerT) this.lingerT.clear();
+    this.lingerT = this.clock.setTimeout(() => this.disconnect(), RelayRoom.lingerMs);
   }
 
   onJoin(client, options, auth) {
     if (this.lingerT) { this.lingerT.clear(); this.lingerT = null; }
-    client.userData = { uid: auth.uid, bucket: BURST, at: Date.now() };
+    client.userData = { uid: auth.uid, bucket: BURST, bytes: BYTE_BURST, at: Date.now(), wrote: 0 };
     client.send('hello', { uid: auth.uid, now: Date.now(), tree: this.tree });
   }
 
@@ -73,43 +89,71 @@ export class RelayRoom extends Room {
   onLeave(client) {
     const ops = this.od.get(client.sessionId);
     this.od.delete(client.sessionId);
-    if (ops) for (const op of ops.values()) this.commit(op, null);
-    if (this.clients.length === 0) this.lingerT = this.clock.setTimeout(() => this.disconnect(), LINGER_MS);
+    // Checked again now: it may have been allowed when it was left with us and not be any more.
+    if (ops) for (const op of ops.values()) if (this.allowed(client.userData.uid, op)) this.commit(op, null);
+    if (this.clients.length === 0) this.linger();
   }
 
   onDispose() {
     if (live.get(this.key) === this) live.delete(this.key);
+    const n = (made.get(this.by) || 0) - 1;
+    if (n > 0) made.set(this.by, n); else made.delete(this.by);
   }
 
   // ---- writes ----
 
   allowed(uid, op) {
-    // A player may only write their own players/<uid> entry. Anyone may remove an entry or the whole room
-    // (games clean up players who have gone), and anything else in the room is shared, as it was in Firebase.
+    // A player may only write their own players/<uid> entry. Anyone may remove the entry of someone who has gone or
+    // gone quiet, and the whole room once nobody else is playing in it (games clean up after each other). Anything
+    // else in the room is shared, as it was in Firebase.
     for (const [segs, v] of expand(op)) {
       const removing = clean(v) === null;
-      if (segs.length === 0 && !removing) return false;
-      if (segs[0] === 'players') {
-        if (segs.length === 1 && !removing) return false;
-        if (segs.length >= 2 && segs[1] !== uid && !removing) return false;
+      if (badPath(segs)) return false;
+      if (segs.length === 0 || (segs[0] === 'players' && segs.length === 1)) {
+        if (!removing || this.playing(u => u !== uid)) return false;
+      } else if (segs[0] === 'players' && segs[1] !== uid) {
+        if (!removing || this.playing(u => u === segs[1])) return false;
       }
     }
     return true;
   }
 
+  // Is anyone who matches here and playing? (Someone whose connection has dropped isn't in this.clients.)
+  playing(match) {
+    const since = Date.now() - RelayRoom.activeMs;
+    return this.clients.some(c => c.userData && c.userData.wrote > since && match(c.userData.uid));
+  }
+
+  // Would `bytes` more still fit? Measuring a big room takes a few milliseconds, so it's only done once what has been
+  // written since the last time could have filled it, and at most four times a second.
+  hasRoomFor(bytes) {
+    if (this.size + this.added + bytes <= MAX_ROOM_BYTES) return true;
+    const t = Date.now();
+    if (t - this.sizedAt < 250) return false;
+    this.size = Buffer.byteLength(JSON.stringify(this.tree || {}));
+    this.added = 0;
+    this.sizedAt = t;
+    return this.size + bytes <= MAX_ROOM_BYTES;
+  }
+
+  // The limits every message has to pass: { err } if it doesn't, { size } in bytes if it does.
   check(client, msg) {
     const u = client.userData;
     const t = Date.now();
     u.bucket = Math.min(BURST, u.bucket + (t - u.at) * RATE / 1000);
+    u.bytes = Math.min(BYTE_BURST, u.bytes + (t - u.at) * BYTE_RATE / 1000);
     u.at = t;
-    if (u.bucket < 1) return 'Too many writes';
+    if (u.bucket < 1) return { err: 'Too many writes' };
     u.bucket -= 1;
-    if (!msg || typeof msg !== 'object') return 'Bad write';
-    if (typeof msg.p !== 'string' || msg.p.length > 512) return 'Bad path';
+    if (!msg || typeof msg !== 'object') return { err: 'Bad write' };
+    if (typeof msg.p !== 'string' || msg.p.length > 512) return { err: 'Bad path' };
+    if (tooDeep(msg.v) || tooDeep(msg.expect)) return { err: 'Bad value' };
     let size = 0;
-    try { size = JSON.stringify(msg).length; } catch (e) { return 'Bad value'; }
-    if (size > MAX_OP_BYTES) return 'Write too large';
-    return null;
+    try { size = Buffer.byteLength(JSON.stringify(msg)); } catch (e) { return { err: 'Bad value' }; }
+    if (size > MAX_OP_BYTES) return { err: 'Write too large' };
+    if (u.bytes < size) return { err: 'Too many writes' };
+    u.bytes -= size;
+    return { size };
   }
 
   validOp(msg) {
@@ -125,29 +169,41 @@ export class RelayRoom extends Room {
     return resolved;
   }
 
-  handleOp(client, msg) {
-    const bad = this.check(client, msg) || (!this.validOp(msg) && 'Bad write');
-    if (bad) return { err: bad };
-    if (!this.allowed(client.userData.uid, msg)) return { err: 'permission_denied', cur: getAt(this.tree, splitPath(msg.p)) };
-    if (this.full && !(msg.o === 'r' || (msg.o === 's' && clean(msg.v) === null))) return { err: 'Room is full of data' };
-    const r = this.commit(msg, client);
-    return r === msg || r.v === msg.v ? { ok: 1 } : { ok: 1, v: r.v };
-  }
-
-  handleCas(client, msg) {
-    const bad = this.check(client, msg);
-    if (bad) return { err: bad };
-    const segs = splitPath(msg.p), cur = getAt(this.tree, segs);
-    if (!same(clean(cur), clean(msg.expect))) return { err: 'conflict', cur };
-    const op = { o: 's', p: msg.p, v: msg.v };
-    if (!this.allowed(client.userData.uid, op)) return { err: 'permission_denied', cur };
+  // A player's write that has passed check(): is it allowed, and does it fit? Then it goes in.
+  write(client, op, size) {
+    const u = client.userData;
+    if (!this.allowed(u.uid, op)) return { err: 'permission_denied', cur: getAt(this.tree, splitPath(op.p)) };
+    const adding = expand(op).filter(w => clean(w[1]) !== null);
+    if (adding.length) {                // removing always fits: it's how a full room shrinks
+      if (!this.hasRoomFor(size)) return { err: 'Room is full of data' };
+      this.added += size;
+      if (adding.some(([segs]) => segs[0] === 'players')) u.wrote = Date.now();   // only ever their own entry, see allowed()
+    }
     const r = this.commit(op, client);
     return { ok: 1, v: r.v };
   }
 
+  handleOp(client, msg) {
+    const { err, size } = this.check(client, msg);
+    if (err) return { err };
+    if (!this.validOp(msg)) return { err: 'Bad write' };
+    const r = this.write(client, msg, size);
+    if (r.ok && r.v === msg.v) delete r.v;   // nothing was filled in, so the page already has it
+    return r;
+  }
+
+  handleCas(client, msg) {
+    const { err, size } = this.check(client, msg);
+    if (err) return { err };
+    const cur = getAt(this.tree, splitPath(msg.p));
+    if (!same(clean(cur), clean(msg.expect))) return { err: 'conflict', cur };
+    return this.write(client, { o: 's', p: msg.p, v: msg.v }, size);
+  }
+
   handleOd(client, msg) {
-    const bad = this.check(client, msg);
-    if (bad) return { err: bad };
+    const { err, size } = this.check(client, msg);
+    if (err) return { err };
+    if (size > MAX_OD_BYTES) return { err: 'Write too large' };
     let ops = this.od.get(client.sessionId);
     if (!ops) this.od.set(client.sessionId, ops = new Map());
     const p = splitPath(msg.p).join('/');

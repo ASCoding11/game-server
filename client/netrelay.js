@@ -22,6 +22,9 @@
   // ---------------- The room tree (same rules as Firebase; mirrors game-server/src/tree.js) ----------------
   var isObj = function (v) { return v !== null && typeof v === 'object'; };
   function split(p) { return p == null ? [] : String(p).split('/').filter(function (s) { return s.length; }); }
+  // The one key that isn't data: writing to it would reach every object in the page.
+  var BAD_KEY = /^__proto__$/;
+  function badPath(segs) { return segs.some(function (s) { return BAD_KEY.test(s); }); }
   function clean(v) {
     if (v === undefined || v === null) return null;
     if (typeof v === 'number') return isFinite(v) ? v : null;
@@ -33,10 +36,11 @@
       return any ? out : null;
     }
     out = {};
-    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k)) { c = clean(v[k]); if (c !== null) { out[k] = c; any = true; } }
+    for (var k in v) if (Object.prototype.hasOwnProperty.call(v, k) && !BAD_KEY.test(k)) { c = clean(v[k]); if (c !== null) { out[k] = c; any = true; } }
     return any ? out : null;
   }
   function getAt(tree, segs) {
+    if (badPath(segs)) return null;
     var cur = tree;
     for (var i = 0; i < segs.length; i++) { if (!isObj(cur)) return null; cur = cur[segs[i]]; if (cur === undefined) return null; }
     return cur === undefined ? null : cur;
@@ -47,6 +51,7 @@
     return true;
   }
   function setAt(tree, segs, value) {
+    if (badPath(segs)) return tree;
     value = clean(value);
     if (!segs.length) return value;
     var root = isObj(tree) ? tree : {}, stack = [root], cur = root, i;

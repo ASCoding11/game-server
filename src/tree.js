@@ -10,6 +10,11 @@ export function splitPath(p) {
 export function joinPath(segs) { return segs.join('/'); }
 
 const isObj = v => v !== null && typeof v === 'object';
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+// The one key that isn't data: following or writing it would reach every object on the server.
+const BAD_KEY = '__proto__';
+export function badPath(segs) { return segs.includes(BAD_KEY); }
 
 // Firebase never stores null, undefined, empty objects or empty arrays. Clean a value the same way.
 export function clean(v) {
@@ -25,6 +30,7 @@ export function clean(v) {
   const out = {};
   let any = false;
   for (const k of Object.keys(v)) {
+    if (k === BAD_KEY) continue;
     const c = clean(v[k]);
     if (c !== null) { out[k] = c; any = true; }
   }
@@ -34,7 +40,7 @@ export function clean(v) {
 export function getAt(tree, segs) {
   let cur = tree;
   for (const s of segs) {
-    if (!isObj(cur)) return null;
+    if (!isObj(cur) || !own(cur, s)) return null;   // only what was stored, never what every object is born with
     cur = cur[s];
     if (cur === undefined) return null;
   }
@@ -43,6 +49,7 @@ export function getAt(tree, segs) {
 
 // Returns the new root (the root itself can become null).
 export function setAt(tree, segs, value) {
+  if (badPath(segs)) return tree;
   value = clean(value);
   if (!segs.length) return value;
   const root = isObj(tree) ? tree : {};
@@ -50,7 +57,7 @@ export function setAt(tree, segs, value) {
   let cur = root;
   for (let i = 0; i < segs.length - 1; i++) {
     const s = segs[i];
-    if (!isObj(cur[s])) {
+    if (!own(cur, s) || !isObj(cur[s])) {
       if (value === null) return isObj(tree) ? tree : null;   // removing something that isn't there
       cur[s] = {};
     }
@@ -71,28 +78,37 @@ export function setAt(tree, segs, value) {
 
 function isEmpty(o) {
   if (Array.isArray(o)) return !o.some(x => x !== null && x !== undefined);
-  for (const k in o) if (Object.prototype.hasOwnProperty.call(o, k)) return false;
+  for (const k in o) if (own(o, k)) return false;
   return true;
 }
 
 // Server values: {".sv":"timestamp"} becomes the server's clock; {".sv":{"increment":n}} adds n to what's there.
 export function resolveSentinels(v, now, current) {
   if (!isObj(v)) return v;
-  if (Object.prototype.hasOwnProperty.call(v, '.sv')) {
+  if (own(v, '.sv')) {
     const sv = v['.sv'];
     if (sv === 'timestamp') return now;
     if (isObj(sv) && typeof sv.increment === 'number') return (typeof current === 'number' ? current : 0) + sv.increment;
     return null;
   }
   const out = Array.isArray(v) ? [] : {};
-  for (const k of Object.keys(v)) out[k] = resolveSentinels(v[k], now, isObj(current) ? current[k] : undefined);
+  for (const k of Object.keys(v)) if (k !== BAD_KEY) out[k] = resolveSentinels(v[k], now, isObj(current) && own(current, k) ? current[k] : undefined);
   return out;
 }
 
 export function hasSentinel(v) {
   if (!isObj(v)) return false;
-  if (Object.prototype.hasOwnProperty.call(v, '.sv')) return true;
+  if (own(v, '.sv')) return true;
   for (const k of Object.keys(v)) if (hasSentinel(v[k])) return true;
+  return false;
+}
+
+// Is anything in v nested more than `max` levels deep? (Firebase stops at 32. Without a limit, one write nested
+// thousands of levels deep runs whoever reads it out of stack.)
+export function tooDeep(v, max = 32) {
+  if (!isObj(v)) return false;
+  if (max <= 0) return true;
+  for (const k of Object.keys(v)) if (tooDeep(v[k], max - 1)) return true;
   return false;
 }
 
@@ -102,7 +118,7 @@ export function same(a, b) {
   if (!isObj(a) || !isObj(b)) return false;
   const ka = Object.keys(a), kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
-  for (const k of ka) if (!same(a[k], b[k])) return false;
+  for (const k of ka) if (!own(b, k) || !same(a[k], b[k])) return false;
   return true;
 }
 

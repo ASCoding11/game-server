@@ -37,9 +37,14 @@ price, and a player's moves only go a few milliseconds away.
   Firebase ID token when joining, and the server checks it against Google's keys, so a player can only be themselves.
 - **Rules**:
   - A player may write only their own `players/<uid>` entry.
-  - Anyone in the room may remove an entry (games clean up players who have gone).
+  - Anyone in the room may remove the entry of someone who has left or hasn't written to their own entry for 5 seconds
+    (games clean up players who have gone), but not of someone who is playing. The same goes for clearing the whole room.
   - Everything else in the room is shared, as it was in Firebase.
-  - Per player: at most 120 writes a second and 64 KB per write. Per room: at most 2 MB of data and 40 players.
+  - `__proto__` is never read, followed or stored, and values can be nested 32 levels deep at most, like in Firebase.
+  - Per player: at most 120 writes and 256 KB a second, 64 KB per write (4 KB for a disconnect write), and 20 rooms
+    they opened in memory at once. Per room: at most 2 MB of data and 40 players.
+  - A room is only made for someone whose sign-in checks out, and closes 2 minutes after the last player leaves (or if
+    whoever opened it never arrives).
 
 ### What stays on Firebase
 
@@ -52,7 +57,7 @@ price, and a player's moves only go a few milliseconds away.
 
 ```bash
 npm install
-npm test                                              # 15 tests: two simulated players per test, sign-in check
+npm test                                              # simulated players against a real relay, sign-in and limits
 AUTH_MODE=off ALLOW_INSECURE_AUTH=1 npm start         # local only: the "token" is taken as the user id
 ```
 

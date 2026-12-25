@@ -2,7 +2,7 @@
 // Back Room games use (rooms/<prefix>-<code>). See README.md.
 import { Server, matchMaker } from '@colyseus/core';
 import { WebSocketTransport } from '@colyseus/ws-transport';
-import { RelayRoom, live, ROOM_KEY } from './RelayRoom.js';
+import { RelayRoom, live, ROOM_KEY, MAX_OP_BYTES } from './RelayRoom.js';
 import { makeVerifier } from './auth.js';
 import { splitPath, getAt } from './tree.js';
 
@@ -22,7 +22,9 @@ export async function start({ port = PORT, verify } = {}) {
   RelayRoom.verify = verify || makeVerifier({ projectId: env.FIREBASE_PROJECT_ID || 'rumblekarts', mode: AUTH_MODE });
 
   const server = new Server({
-    transport: new WebSocketTransport({ pingInterval: 5000, pingMaxRetries: 3 }),
+    // Colyseus hangs up on messages over 4 KB unless told otherwise, and a page that is hung up on sends the same one
+    // again, for ever. RelayRoom's own limit is what counts; this one is higher so that a write over it gets an answer.
+    transport: new WebSocketTransport({ pingInterval: 5000, pingMaxRetries: 3, maxPayload: 4 * MAX_OP_BYTES }),
     greet: false,
     express: app => {
       app.use((req, res, next) => {
