@@ -12,9 +12,41 @@ export function joinPath(segs) { return segs.join('/'); }
 const isObj = v => v !== null && typeof v === 'object';
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-// The one key that isn't data: following or writing it would reach every object on the server.
-const BAD_KEY = '__proto__';
-export function badPath(segs) { return segs.includes(BAD_KEY); }
+// Names every object is born with (__proto__, constructor, toString...) are never data. Following __proto__ would
+// reach every object on the server, and the others confuse pages that look a name up without checking whose it is.
+const BORN = Object.prototype;
+const DEEPEST = 32;                      // levels from the room down, like Firebase
+
+// Could this be stored: plain JSON (no Map, Set, date or bytes, which don't show their size), not nested too deep and
+// without those names?
+export function plainValue(v, levels = DEEPEST) {
+  if (v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return true;
+  if (typeof v !== 'object' || levels <= 0) return false;
+  if (Array.isArray(v)) return v.every(x => plainValue(x, levels - 1));
+  const proto = Object.getPrototypeOf(v);
+  if (proto !== BORN && proto !== null) return false;
+  return Object.keys(v).every(k => !(k in BORN) && plainValue(v[k], levels - 1));
+}
+
+// Can this write go in as it is? Also turns down an update that writes inside something it sets itself (Firebase does
+// too), and an index far past the end of a stored list, which would fill the gap with nothing for millions of places.
+export function goodWrites(tree, writes) {
+  for (const [segs, v] of writes) {
+    if (segs.length > DEEPEST || segs.some(s => s in BORN) || !plainValue(v, DEEPEST - segs.length)) return false;
+    let cur = tree;
+    for (const s of segs) {
+      if (!isObj(cur)) break;
+      if (Array.isArray(cur) && !nearIndex(cur, s)) return false;
+      cur = own(cur, s) ? cur[s] : null;
+    }
+  }
+  if (writes.length > 1) {
+    const paths = writes.map(w => joinPath(w[0]) + '/').sort();
+    for (let i = 1; i < paths.length; i++) if (paths[i].startsWith(paths[i - 1])) return false;
+  }
+  return true;
+}
+const nearIndex = (list, s) => /^(0|[1-9]\d{0,8})$/.test(s) && Number(s) <= list.length + 16;
 
 // Firebase never stores null, undefined, empty objects or empty arrays. Clean a value the same way.
 export function clean(v) {
@@ -30,7 +62,7 @@ export function clean(v) {
   const out = {};
   let any = false;
   for (const k of Object.keys(v)) {
-    if (k === BAD_KEY) continue;
+    if (k in BORN) continue;
     const c = clean(v[k]);
     if (c !== null) { out[k] = c; any = true; }
   }
@@ -49,7 +81,7 @@ export function getAt(tree, segs) {
 
 // Returns the new root (the root itself can become null).
 export function setAt(tree, segs, value) {
-  if (badPath(segs)) return tree;
+  if (segs.some(s => s in BORN)) return tree;
   value = clean(value);
   if (!segs.length) return value;
   const root = isObj(tree) ? tree : {};
@@ -92,7 +124,7 @@ export function resolveSentinels(v, now, current) {
     return null;
   }
   const out = Array.isArray(v) ? [] : {};
-  for (const k of Object.keys(v)) if (k !== BAD_KEY) out[k] = resolveSentinels(v[k], now, isObj(current) && own(current, k) ? current[k] : undefined);
+  for (const k of Object.keys(v)) if (!(k in BORN)) out[k] = resolveSentinels(v[k], now, isObj(current) && own(current, k) ? current[k] : undefined);
   return out;
 }
 
@@ -100,15 +132,6 @@ export function hasSentinel(v) {
   if (!isObj(v)) return false;
   if (own(v, '.sv')) return true;
   for (const k of Object.keys(v)) if (hasSentinel(v[k])) return true;
-  return false;
-}
-
-// Is anything in v nested more than `max` levels deep? (Firebase stops at 32. Without a limit, one write nested
-// thousands of levels deep runs whoever reads it out of stack.)
-export function tooDeep(v, max = 32) {
-  if (!isObj(v)) return false;
-  if (max <= 0) return true;
-  for (const k of Object.keys(v)) if (tooDeep(v[k], max - 1)) return true;
   return false;
 }
 

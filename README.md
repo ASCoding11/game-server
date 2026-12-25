@@ -40,9 +40,11 @@ price, and a player's moves only go a few milliseconds away.
   - Anyone in the room may remove the entry of someone who has left or hasn't written to their own entry for 5 seconds
     (games clean up players who have gone), but not of someone who is playing. The same goes for clearing the whole room.
   - Everything else in the room is shared, as it was in Firebase.
-  - `__proto__` is never read, followed or stored, and values can be nested 32 levels deep at most, like in Firebase.
-  - Per player: at most 120 writes and 256 KB a second, 64 KB per write (4 KB for a disconnect write), and 20 rooms
-    they opened in memory at once. Per room: at most 2 MB of data and 40 players.
+  - Only plain JSON is stored, nested 32 levels deep at most (like in Firebase), and never under a name every object is
+    born with (`__proto__`, `constructor`, `toString`...). A list can only be added to near its end.
+  - Per player: at most 120 writes and 256 KB a second (a refused write, and what is sent back with it, count too),
+    64 KB per write (4 KB for a disconnect write), and 20 rooms they opened in memory at once. Per room: at most 2 MB of
+    data and 40 players.
   - A room is only made for someone whose sign-in checks out, and closes 2 minutes after the last player leaves (or if
     whoever opened it never arrives).
 

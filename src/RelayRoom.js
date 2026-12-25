@@ -12,7 +12,7 @@
 //   hello {uid, now, tree}              sent once on join
 //   x     op                            someone else's write, with server values filled in
 import { Room } from '@colyseus/core';
-import { splitPath, getAt, applyOp, resolveOp, expand, same, clean, badPath, tooDeep } from './tree.js';
+import { splitPath, getAt, applyOp, resolveOp, expand, same, clean, plainValue, goodWrites } from './tree.js';
 
 // A room code: most games use <prefix>-<code> (cl-4821, ss-pub-2); Rumble Karts' codes have no prefix (lobby-2, maple42).
 export const ROOM_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,44}$/;
@@ -27,6 +27,8 @@ const BYTE_RATE = 256 * 1024, BYTE_BURST = 1024 * 1024;   // and bytes per secon
 const MAX_ROOMS_EACH = 20;              // rooms one player may have opened that are still in memory
 
 const made = new Map();                 // uid -> how many rooms in memory they opened
+
+const bytesOf = v => Buffer.byteLength(JSON.stringify(v === undefined ? null : v));
 
 export class RelayRoom extends Room {
   static lingerMs = 2 * 60 * 1000;      // keep an empty room's data this long, like a refresh or a quick rejoin needs
@@ -61,7 +63,7 @@ export class RelayRoom extends Room {
     this.onMessage('op', (client, msg) => this.handleOp(client, msg));
     this.onMessage('cas', (client, msg) => this.handleCas(client, msg));
     this.onMessage('od', (client, msg) => this.handleOd(client, msg));
-    this.onMessage('sync', () => ({ now: Date.now(), tree: this.tree }));
+    this.onMessage('sync', client => this.handleSync(client));
     this.onMessage('time', () => Date.now());
   }
 
@@ -89,8 +91,10 @@ export class RelayRoom extends Room {
   onLeave(client) {
     const ops = this.od.get(client.sessionId);
     this.od.delete(client.sessionId);
-    // Checked again now: it may have been allowed when it was left with us and not be any more.
-    if (ops) for (const op of ops.values()) if (this.allowed(client.userData.uid, op)) this.commit(op, null);
+    // Checked again now: it may have been allowed, or have fitted, when it was left with us and not any more.
+    if (ops) for (const op of ops.values()) {
+      if (this.allowed(client.userData.uid, op) && this.takeRoom(op, bytesOf(op))) this.commit(op, null);
+    }
     if (this.clients.length === 0) this.linger();
   }
 
@@ -106,9 +110,10 @@ export class RelayRoom extends Room {
     // A player may only write their own players/<uid> entry. Anyone may remove the entry of someone who has gone or
     // gone quiet, and the whole room once nobody else is playing in it (games clean up after each other). Anything
     // else in the room is shared, as it was in Firebase.
-    for (const [segs, v] of expand(op)) {
+    const writes = expand(op);
+    if (!goodWrites(this.tree, writes)) return false;
+    for (const [segs, v] of writes) {
       const removing = clean(v) === null;
-      if (badPath(segs)) return false;
       if (segs.length === 0 || (segs[0] === 'players' && segs.length === 1)) {
         if (!removing || this.playing(u => u !== uid)) return false;
       } else if (segs[0] === 'players' && segs[1] !== uid) {
@@ -124,36 +129,64 @@ export class RelayRoom extends Room {
     return this.clients.some(c => c.userData && c.userData.wrote > since && match(c.userData.uid));
   }
 
+  // Makes room for an op of `bytes`, or says there is none. Removing always fits: it's how a full room shrinks.
+  takeRoom(op, bytes) {
+    if (!expand(op).some(w => clean(w[1]) !== null)) return true;
+    if (!this.hasRoomFor(bytes)) return false;
+    this.added += bytes;
+    return true;
+  }
+
   // Would `bytes` more still fit? Measuring a big room takes a few milliseconds, so it's only done once what has been
   // written since the last time could have filled it, and at most four times a second.
   hasRoomFor(bytes) {
     if (this.size + this.added + bytes <= MAX_ROOM_BYTES) return true;
     const t = Date.now();
     if (t - this.sizedAt < 250) return false;
-    this.size = Buffer.byteLength(JSON.stringify(this.tree || {}));
+    this.size = bytesOf(this.tree);
     this.added = 0;
     this.sizedAt = t;
     return this.size + bytes <= MAX_ROOM_BYTES;
   }
 
-  // The limits every message has to pass: { err } if it doesn't, { size } in bytes if it does.
-  check(client, msg) {
-    const u = client.userData;
+  // Fills a player's allowance up again for the time that has passed. False while they have used it all.
+  mayTalk(u) {
     const t = Date.now();
     u.bucket = Math.min(BURST, u.bucket + (t - u.at) * RATE / 1000);
     u.bytes = Math.min(BYTE_BURST, u.bytes + (t - u.at) * BYTE_RATE / 1000);
     u.at = t;
-    if (u.bucket < 1) return { err: 'Too many writes' };
+    if (u.bucket < 1 || u.bytes <= 0) return false;
     u.bucket -= 1;
+    return true;
+  }
+
+  // The limits every message has to pass: { err } if it doesn't, { size } in bytes if it does. What it weighs comes out
+  // of the player's allowance either way, because a message that is refused has been read too.
+  check(client, msg) {
+    const u = client.userData;
+    if (!this.mayTalk(u)) return { err: 'Too many writes' };
     if (!msg || typeof msg !== 'object') return { err: 'Bad write' };
     if (typeof msg.p !== 'string' || msg.p.length > 512) return { err: 'Bad path' };
-    if (tooDeep(msg.v) || tooDeep(msg.expect)) return { err: 'Bad value' };
-    let size = 0;
-    try { size = Buffer.byteLength(JSON.stringify(msg)); } catch (e) { return { err: 'Bad value' }; }
-    if (size > MAX_OP_BYTES) return { err: 'Write too large' };
-    if (u.bytes < size) return { err: 'Too many writes' };
+    if (!plainValue(msg.v) || !plainValue(msg.expect)) { u.bytes -= MAX_OP_BYTES; return { err: 'Bad value' }; }
+    const size = bytesOf(msg);
     u.bytes -= size;
-    return { size };
+    return size > MAX_OP_BYTES ? { err: 'Write too large' } : { size };
+  }
+
+  // Turns a write down with what the room holds there instead, so the page can put that back. That comes out of the
+  // same allowance, or a few bytes could ask for a whole room over and over.
+  refuse(client, err, p) {
+    const u = client.userData;
+    if (u.bytes <= 0) return { err: 'Too many writes' };
+    const cur = getAt(this.tree, splitPath(p));
+    u.bytes -= bytesOf(cur);
+    return { err, cur };
+  }
+
+  handleSync(client) {
+    if (!this.mayTalk(client.userData)) throw new Error('Too many requests');
+    client.userData.bytes -= bytesOf(this.tree);
+    return { now: Date.now(), tree: this.tree };
   }
 
   validOp(msg) {
@@ -172,13 +205,10 @@ export class RelayRoom extends Room {
   // A player's write that has passed check(): is it allowed, and does it fit? Then it goes in.
   write(client, op, size) {
     const u = client.userData;
-    if (!this.allowed(u.uid, op)) return { err: 'permission_denied', cur: getAt(this.tree, splitPath(op.p)) };
-    const adding = expand(op).filter(w => clean(w[1]) !== null);
-    if (adding.length) {                // removing always fits: it's how a full room shrinks
-      if (!this.hasRoomFor(size)) return { err: 'Room is full of data' };
-      this.added += size;
-      if (adding.some(([segs]) => segs[0] === 'players')) u.wrote = Date.now();   // only ever their own entry, see allowed()
-    }
+    if (!this.allowed(u.uid, op)) return this.refuse(client, 'permission_denied', op.p);
+    if (!this.takeRoom(op, size)) return { err: 'Room is full of data' };
+    // (An entry under players that isn't being removed can only be their own, see allowed.)
+    if (expand(op).some(([segs, v]) => segs[0] === 'players' && clean(v) !== null)) u.wrote = Date.now();
     const r = this.commit(op, client);
     return { ok: 1, v: r.v };
   }
@@ -195,8 +225,7 @@ export class RelayRoom extends Room {
   handleCas(client, msg) {
     const { err, size } = this.check(client, msg);
     if (err) return { err };
-    const cur = getAt(this.tree, splitPath(msg.p));
-    if (!same(clean(cur), clean(msg.expect))) return { err: 'conflict', cur };
+    if (!same(clean(getAt(this.tree, splitPath(msg.p))), clean(msg.expect))) return this.refuse(client, 'conflict', msg.p);
     return this.write(client, { o: 's', p: msg.p, v: msg.v }, size);
   }
 

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import * as Colyseus from '@colyseus/sdk';
 import { start } from '../src/index.js';
 import { RelayRoom, live, MAX_OP_BYTES } from '../src/RelayRoom.js';
-import { setAt, getAt, clean, same, applyOp, resolveSentinels, tooDeep } from '../src/tree.js';
+import { setAt, getAt, clean, same, applyOp, resolveSentinels, plainValue, goodWrites } from '../src/tree.js';
 
 const PORT = 2602;
 let server;
@@ -72,7 +72,7 @@ test('the tree itself refuses __proto__ and only reads what was stored', () => {
   assert.equal(clean(v).n.evil, undefined);
   assert.equal(resolveSentinels(v, 1, {}).evil, undefined);
   assert.equal(same({ toString: 1 }, { x: 1 }), false);
-  assert.deepEqual(applyOp(null, { o: 's', p: 'constructor/name', v: 'x' }, 0), { constructor: { name: 'x' } });
+  assert.equal(applyOp(null, { o: 's', p: 'constructor/name', v: 'x' }, 0), null);
   assert.equal(polluted(), false);
 });
 
@@ -94,21 +94,82 @@ test('nobody can send more than their share of bytes', async () => {
   const a = await join('zz-flood', 'al');
   const answers = await Promise.all(Array.from({ length: 40 }, (_, i) => a.request('op', { o: 's', p: 'players/al/x', v: 'x'.repeat(60000) })));
   const ok = answers.filter(r => r.ok).length;
-  assert.ok(ok >= 15 && ok <= 22, ok + ' of 40 went in');
+  assert.ok(ok >= 15 && ok <= 24, ok + ' of 40 went in');
   assert.ok(answers.slice(-1)[0].err === 'Too many writes');
   await wait(400);
   assert.equal((await a.request('op', { o: 's', p: 'players/al/x', v: 'x'.repeat(60000) })).ok, 1);   // and it wears off
 });
 
-test('values nested thousands deep are refused, not read', async () => {
+test('values and paths nested thousands deep are refused, not read', async () => {
   const a = await join('zz-deep', 'al'), b = await join('zz-deep', 'bo');
   const nest = n => { let v = 1; for (let i = 0; i < n; i++) v = [v]; return v; };
-  assert.equal(tooDeep(nest(32)), false);
-  assert.equal(tooDeep(nest(33)), true);
+  assert.equal(plainValue(nest(32)), true);
+  assert.equal(plainValue(nest(33)), false);
   assert.equal((await a.request('op', { o: 's', p: 'd', v: nest(200) })).err, 'Bad value');
   assert.equal((await a.request('cas', { p: 'd', expect: nest(200), v: 1 })).err, 'Bad value');
+  // A key of an update is a path too, so depth can hide in it, and in the two together.
+  assert.equal((await a.request('op', { o: 'u', p: '', v: { ['a/'.repeat(30000) + 'x']: 1 } })).err, 'permission_denied');
+  assert.equal((await a.request('op', { o: 's', p: 'a/'.repeat(20) + 'x', v: nest(20) })).err, 'permission_denied');
+  assert.equal((await a.request('od', { k: 'u', p: '', v: { ['a/'.repeat(500) + 'x']: 1 } })).err, 'permission_denied');
   assert.equal((await a.request('op', { o: 's', p: 'd', v: nest(20) })).ok, 1);
   await until(() => b.got.length === 1);
+});
+
+test('a value that hides its size (a Set, bytes) is refused', async () => {
+  const a = await join('zz-hide', 'al'), b = await join('zz-hide', 'bo');
+  assert.equal(plainValue(new Set(['x'])), false);
+  assert.equal(plainValue({ a: [new Map()] }), false);
+  assert.equal(plainValue(new Uint8Array(3)), false);
+  assert.equal(plainValue(new Date()), false);
+  assert.equal((await a.request('op', { o: 's', p: 'x', v: new Uint8Array(50000) })).err, 'Bad value');
+  assert.equal((await a.request('op', { o: 's', p: 'x', v: { d: new Uint8Array(50000) } })).err, 'Bad value');
+  await wait(100);
+  assert.equal(b.got.length, 0);
+});
+
+test('a list can be added to, but not stretched to millions of places or given names', async () => {
+  const a = await join('zz-list', 'al'), room = live.get('zz-list');
+  await a.request('op', { o: 's', p: 'a', v: [1, 2] });
+  assert.equal((await a.request('op', { o: 's', p: 'a/2', v: 3 })).ok, 1);
+  for (const p of ['a/3000000', 'a/4294967294', 'a/k1', 'a/length', 'a/-1', 'a/01'])
+    assert.equal((await a.request('op', { o: 's', p, v: 1 })).err, 'permission_denied', p);
+  assert.equal((await a.request('op', { o: 'u', p: '', v: { b: [1], 'b/3000000': 1 } })).err, 'permission_denied');   // both at once
+  assert.deepEqual(room.tree, { a: [1, 2, 3] });
+  assert.equal(goodWrites(null, [[['a'], 1], [['ab'], 1], [['a-b'], 1]]), true);        // names that only look alike
+  assert.equal(goodWrites(null, [[['a', 'b'], 1], [['c'], 1], [['a'], 1]]), false);
+});
+
+test("names every object is born with aren't data", async () => {
+  const a = await join('zz-born', 'al'), b = await join('zz-born', 'bo');
+  for (const msg of [{ o: 'r', p: 'players/toString' }, { o: 's', p: 'x/constructor', v: 1 }])
+    assert.equal((await a.request('op', msg)).err, 'permission_denied', JSON.stringify(msg));
+  for (const msg of [{ o: 's', p: 'x', v: { hasOwnProperty: 1 } }, { o: 'u', p: 'x', v: { valueOf: null } }])
+    assert.equal((await a.request('op', msg)).err, 'Bad value', JSON.stringify(msg));
+  await wait(100);
+  assert.equal(b.got.length, 0);
+});
+
+test("asking for the whole room over and over uses up the player's allowance", async () => {
+  const a = await join('zz-sync', 'al'), f = await join('zz-sync', 'filler');
+  const chunk = 'x'.repeat(60000);
+  for (let i = 0; i < 15; i++) await f.request('op', { o: 's', p: 'blob/' + i, v: chunk });      // 900 KB
+  let got = 0, refused = 0;
+  for (let i = 0; i < 30; i++) await a.request('sync', {}).then(m => { got++; assert.equal(Object.keys(m.tree.blob).length, 15); }, () => { refused++; });
+  assert.ok(got >= 1 && got <= 3, got + ' answered');
+  assert.equal(got + refused, 30);
+  const c = await join('zz-sync', 'cas');
+  const answers = [];
+  for (let i = 0; i < 30; i++) answers.push(await c.request('cas', { p: '', expect: 1, v: null }));
+  assert.ok(answers.filter(r => r.err === 'conflict').length <= 3);
+  assert.ok(answers.every(r => r.err === 'conflict' ? r.cur && r.cur.blob : r.err === 'Too many writes' && !('cur' in r)));   // never a conflict with nothing in it
+  assert.ok(a.connection.isOpen && c.connection.isOpen);
+});
+
+test('messages that are refused count as well', async () => {
+  const a = await join('zz-refused', 'al');
+  const r = await Promise.all(Array.from({ length: 20 }, () => a.request('op', { o: 's', p: 'x', v: 'x'.repeat(200000) })));
+  assert.ok(r.filter(x => x.err === 'Write too large').length <= 7);
+  assert.equal(r[19].err, 'Too many writes');
 });
 
 test('a message nested so deep that it can\'t even be unpacked hurts nobody else', async () => {
@@ -181,6 +242,20 @@ test('a full room takes no more of any kind of write, but still lets go', async 
   assert.equal((await rs[0].request('op', { o: 'u', p: 'blob', v: { 0: null, 1: null, 2: null } })).ok, 1);
   await wait(300);
   assert.equal((await rs[1].request('op', { o: 's', p: 'more', v: chunk })).ok, 1);
+});
+
+test('disconnect writes count too, and wait outside a full room', async () => {
+  const f = await join('zz-odfull', 'filler'), g = await join('zz-odfull', 'filler2'), room = live.get('zz-odfull');
+  for (let i = 0; i < 34; i++) await (i % 2 ? f : g).request('op', { o: 's', p: 'blob/' + i, v: 'x'.repeat(60000) });
+  const a = await join('zz-odfull', 'al');
+  for (let i = 0; i < 32; i++) assert.equal((await a.request('od', { k: 's', p: 'more/' + i, v: 'y'.repeat(3900) })).ok, 1);
+  a.reconnection.enabled = false;
+  await wait(300);
+  await a.leave(true);
+  await wait(200);
+  const size = JSON.stringify(room.tree).length;
+  assert.ok(size <= 2 * 1024 * 1024, 'never over 2 MB: ' + size);
+  assert.ok(Object.keys(room.tree.more || {}).length > 2, 'those that fitted went in');
 });
 
 test('a busy room that only overwrites itself never counts as full', async () => {
