@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import * as Colyseus from '@colyseus/sdk';
 import { start } from '../src/index.js';
-import { live } from '../src/RelayRoom.js';
+import { RelayRoom, live } from '../src/RelayRoom.js';
 
 // Cut a player's connection from the server side, the way a Wi-Fi drop looks (no goodbye from the page).
 function cut(key, uid) { for (const c of live.get(key).clients) if (c.userData.uid === uid) c.ref.terminate(); }
@@ -72,13 +72,16 @@ test('a value listener fires once at first, then on each change', async () => {
   assert.equal(vals.length, 2);
 });
 
-test("you can't write someone else's player entry, but you can remove it", async () => {
+test("you can't write someone else's player entry, and can only remove it once they've gone quiet", async () => {
   const a = page('amy'), b = page('bo');
   await a.db.ref('rooms/cl-3/players/amy').set({ x: 1 });
   await assert.rejects(b.db.ref('rooms/cl-3/players/amy').set({ x: 99 }), /PERMISSION_DENIED/);
+  await assert.rejects(b.db.ref('rooms/cl-3/players/amy').remove(), /PERMISSION_DENIED/);   // she's playing
   const s = await b.db.ref('rooms/cl-3/players/amy').once('value');
-  assert.deepEqual(s.val(), { x: 1 });
-  await b.db.ref('rooms/cl-3/players/amy').remove();
+  assert.deepEqual(s.val(), { x: 1 });                       // and bo's page put her back
+  const was = RelayRoom.activeMs;
+  RelayRoom.activeMs = -1;                                   // as if she had last moved a while ago
+  try { await b.db.ref('rooms/cl-3/players/amy').remove(); } finally { RelayRoom.activeMs = was; }
   await until(() => !a.win.NetRelay._conns['cl-3'].tree || !a.win.NetRelay._conns['cl-3'].tree.players);
   const s2 = await a.db.ref('rooms/cl-3/players/amy').once('value');
   assert.equal(s2.exists(), false);
